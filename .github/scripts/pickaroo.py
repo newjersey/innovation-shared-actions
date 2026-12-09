@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import os
 import random
@@ -61,16 +62,90 @@ def build_main_message(
     author_mention: str,
     pr_title: str,
     all_reviewer_mentions: str,
+    pr_size: str = "",
 ) -> str:
-    """Build the main Slack message string."""
+    """Build the main Slack message string.
+
+    pr_size, when present, follows the bolded title in italics: **title** _(+12, -3)_
+    """
     message = (
         f"[ <{pr_url}|PR {pr_type}> ] {repo_name} - #{pr_number} by {author_mention}:"
         r"\n"
         f"**{pr_title.strip()}**"
     )
+    if pr_size:
+        message += f" _{pr_size}_"
     if all_reviewer_mentions:
         message += r"\n" + f"Reviewers: {all_reviewer_mentions}"
     return message
+
+
+# Files matching these globs don't count toward PR size. Patterns without a "/"
+# match the file's basename; patterns with a "/" match the path or any trailing
+# portion of it starting at a directory boundary (so "dist/*" matches "web/dist/x.js").
+_SIZE_IGNORE_PATTERNS = [
+    # Lockfiles
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "bun.lock",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+    "Cargo.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "go.sum",
+    "flake.lock",
+    # Build artifacts / minified / snapshots
+    "*.min.js",
+    "*.min.css",
+    "*.map",
+    "*.snap",
+    "*.pb.go",
+    "*_pb2.py",
+    "dist/*",
+    "vendor/*",
+    "node_modules/*",
+]
+
+def is_ignored_for_size(path: str) -> bool:
+    """Return True if a changed file should not count toward PR size."""
+    basename = path.rsplit("/", 1)[-1]
+    parts = path.split("/")
+    suffixes = ["/".join(parts[i:]) for i in range(len(parts))]
+    for pattern in _SIZE_IGNORE_PATTERNS:
+        if "/" in pattern:
+            if any(fnmatch.fnmatchcase(s, pattern) for s in suffixes):
+                return True
+        elif fnmatch.fnmatchcase(basename, pattern):
+            return True
+    return False
+
+
+def summarize_pr_size(files: list[dict]) -> dict:
+    """Sum additions/deletions across non-ignored files.
+
+    Wholly deleted files (status "removed") are skipped: removing code is cheap to review.
+    """
+    counted = [
+        f
+        for f in files
+        if f.get("status") != "removed"
+        and not is_ignored_for_size(f["filename"])
+    ]
+    additions = sum(f.get("additions", 0) for f in counted)
+    deletions = sum(f.get("deletions", 0) for f in counted)
+    return {
+        "additions": additions,
+        "deletions": deletions,
+    }
+
+
+def build_size_line(summary: dict) -> str:
+    return f"(+{summary['additions']}, -{summary['deletions']})"
 
 
 _THREAD_MESSAGE_TEMPLATES = [
@@ -141,6 +216,21 @@ def get_pr_comments(repo: str, pr_number: str, token: str) -> list[dict]:
         url = _next_page(response.headers.get("Link", ""))
         params = {}
     return all_comments
+
+
+def get_pr_files(repo: str, pr_number: str, token: str) -> list[dict]:
+    """GET /repos/{repo}/pulls/{pr_number}/files (all pages; GitHub caps at 3000 files)"""
+    url = f"{_GH_API}/repos/{repo}/pulls/{pr_number}/files"
+    params: dict = {"per_page": 100}
+    headers = _gh_headers(token)
+    all_files: list = []
+    while url:
+        response = requests.get(url, params=params, headers=headers)
+        response.raise_for_status()
+        all_files.extend(response.json())
+        url = _next_page(response.headers.get("Link", ""))
+        params = {}
+    return all_files
 
 
 def post_pr_comment(repo: str, pr_number: str, token: str, body: str) -> dict:
@@ -541,6 +631,27 @@ def cmd_find_comment():
             f.write(f"previously-picked={parsed['previously_picked']}\n")
 
 
+def cmd_pr_size():
+    """Compute PR size, ignoring generated files. Never fails the workflow."""
+    token = os.environ["GITHUB_TOKEN"]
+    repo = os.environ["GITHUB_REPOSITORY"]
+    pr_number = os.environ["PR_NUMBER"]
+    github_output = os.environ["GITHUB_OUTPUT"]
+
+    try:
+        files = get_pr_files(repo, pr_number, token)
+    except Exception as e:
+        print(f"WARNING: Could not fetch PR files for size: {e} — omitting size")
+        summary_line = ""
+    else:
+        summary = summarize_pr_size(files)
+        summary_line = build_size_line(summary)
+        print(summary_line)
+
+    with open(github_output, "a") as f:
+        f.write(f"summary={summary_line}\n")
+
+
 def cmd_build_messages():
     github_env = os.environ["GITHUB_ENV"]
     show = os.environ.get("SHOW", "false").lower() == "true"
@@ -551,6 +662,7 @@ def cmd_build_messages():
     pr_url = os.environ["PR_URL"]
     pr_number = os.environ["PR_NUMBER"]
     pr_title = os.environ["PR_TITLE"]
+    pr_size = os.environ.get("PR_SIZE", "")
     repository = os.environ["GITHUB_REPOSITORY"]
     run_id = os.environ["GITHUB_RUN_ID"]
     repo_name = repository.split("/")[1]
@@ -564,6 +676,7 @@ def cmd_build_messages():
         author_mention=author_mention,
         pr_title=pr_title,
         all_reviewer_mentions=all_reviewer_mentions,
+        pr_size=pr_size,
     )
 
     if show or not picked_reviewer_mentions:
@@ -686,6 +799,7 @@ def main():
         "send-messages": cmd_send_messages,
         "post-comment": cmd_post_comment,
         "select-reviewers": cmd_select_reviewers,
+        "pr-size": cmd_pr_size,
     }
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command not in commands:
