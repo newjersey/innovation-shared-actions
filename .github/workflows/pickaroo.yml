@@ -43,6 +43,10 @@ on:
         default: false
         type: boolean
         description: If true, only post a Slack message without selecting reviewers
+      report_changes:
+        default: true
+        type: boolean
+        description: If true, include the PR's added/removed line counts (excluding lockfiles, generated files, and deleted files) in the Slack message
     secrets:
       SLACK_OAUTH_TOKEN:
         required: false
@@ -117,6 +121,14 @@ jobs:
           github_usernames: ${{ steps.request-reviewers.outputs.all_reviewers }}
           github_slack_mapping: ${{ vars.GH_SLACK_USER_MAP }}
 
+      - name: Compute PR size
+        if: ${{ inputs.report_changes }}
+        id: pr-size
+        run: python .github/scripts/pickaroo.py pr-size
+        env:
+          GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+
       - name: Build Slack messages
         run: python .github/scripts/pickaroo.py build-messages
         env:
@@ -126,6 +138,7 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SIZE: ${{ steps.pr-size.outputs.summary }}
           SHOW: ${{ inputs.show }}
 
       - name: Send Slack messages

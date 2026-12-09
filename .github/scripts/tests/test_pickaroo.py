@@ -8,10 +8,12 @@ from pickaroo import (
     build_candidate_pool,
     build_comment_body,
     build_main_message,
+    build_size_line,
     build_thread_message,
     cmd_build_messages,
     cmd_find_comment,
     cmd_post_comment,
+    cmd_pr_size,
     cmd_select_reviewers,
     cmd_send_messages,
     count_existing_reviewers,
@@ -19,14 +21,17 @@ from pickaroo import (
     filter_by_slack_status,
     get_collaborators,
     get_pr_comments,
+    get_pr_files,
     get_pr_reviews,
     get_requested_reviewers,
     get_team_members,
+    is_ignored_for_size,
     is_ooo,
     parse_pickaroo_comment,
     patch_pr_comment,
     post_pr_comment,
     request_reviewers,
+    summarize_pr_size,
 )
 
 
@@ -1024,3 +1029,166 @@ def test_cmd_send_messages_exits_1_on_bad_token(tmp_path):
         with pytest.raises(SystemExit) as exc_info:
             cmd_send_messages()
     assert exc_info.value.code == 1
+
+
+# ---------------------------------------------------------------------------
+# PR size
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "package-lock.json",
+        "frontend/yarn.lock",
+        "api/poetry.lock",
+        "go.sum",
+        "static/app.min.js",
+        "static/app.js.map",
+        "src/__snapshots__/Button.test.tsx.snap",
+        "dist/bundle.js",
+        "web/dist/bundle.js",
+    ],
+)
+def test_is_ignored_for_size_matches_generated_files(path):
+    assert is_ignored_for_size(path)
+
+
+@pytest.mark.parametrize(
+    "path", ["src/app.py", "README.md", "package.json", "src/distance.py"]
+)
+def test_is_ignored_for_size_keeps_source_files(path):
+    assert not is_ignored_for_size(path)
+
+
+def test_summarize_pr_size_excludes_ignored_files():
+    files = [
+        {"filename": "src/app.py", "additions": 30, "deletions": 10},
+        {"filename": "package-lock.json", "additions": 5000, "deletions": 4000},
+        {"filename": "README.md", "additions": 5, "deletions": 0},
+    ]
+    assert summarize_pr_size(files) == {
+        "additions": 35,
+        "deletions": 10,
+    }
+
+
+def test_summarize_pr_size_excludes_deleted_files():
+    files = [
+        {"filename": "src/app.py", "status": "modified", "additions": 20, "deletions": 5},
+        {"filename": "src/old.py", "status": "removed", "additions": 0, "deletions": 900},
+        {"filename": "src/new.py", "status": "added", "additions": 40, "deletions": 0},
+    ]
+    assert summarize_pr_size(files) == {
+        "additions": 60,
+        "deletions": 5,
+    }
+
+
+def test_build_size_line_format():
+    summary = {"additions": 234, "deletions": 56}
+    assert build_size_line(summary) == "(+234, -56)"
+
+
+def test_build_main_message_puts_italic_size_after_title():
+    result = build_main_message(
+        pr_url="https://github.com/org/repo/pull/42",
+        pr_type="Review",
+        repo_name="my-repo",
+        pr_number="42",
+        author_mention="<@U123>",
+        pr_title="Fix the bug",
+        all_reviewer_mentions="<@U456>",
+        pr_size="(+3, -1)",
+    )
+    assert result.endswith(
+        "**Fix the bug** _(+3, -1)_" + r"\n" + "Reviewers: <@U456>"
+    )
+
+
+def test_build_main_message_size_without_reviewers():
+    result = build_main_message(
+        pr_url="https://github.com/org/repo/pull/42",
+        pr_type="Show",
+        repo_name="my-repo",
+        pr_number="42",
+        author_mention="<@U123>",
+        pr_title="Fix the bug",
+        all_reviewer_mentions="",
+        pr_size="(+3, -1)",
+    )
+    assert result.endswith("**Fix the bug** _(+3, -1)_")
+
+
+def test_build_main_message_no_size_leaves_title_alone():
+    result = build_main_message(
+        pr_url="https://github.com/org/repo/pull/42",
+        pr_type="Review",
+        repo_name="my-repo",
+        pr_number="42",
+        author_mention="<@U123>",
+        pr_title="Fix the bug",
+        all_reviewer_mentions="",
+    )
+    assert result.endswith("**Fix the bug**")
+
+
+def test_cmd_build_messages_includes_pr_size(tmp_path):
+    github_env, env = _build_messages_env(tmp_path, {"PR_SIZE": "(+500, -20)"})
+    with patch.dict("os.environ", env, clear=False):
+        cmd_build_messages()
+    assert "**Fix the bug** _(+500, -20)_" in github_env.read_text()
+
+
+def test_get_pr_files_follows_pagination():
+    page1 = MagicMock()
+    page1.json.return_value = [{"filename": "a.py"}]
+    page1.headers = {
+        "Link": '<https://api.github.com/repos/org/repo/pulls/7/files?page=2>; rel="next"'
+    }
+    page2 = MagicMock()
+    page2.json.return_value = [{"filename": "b.py"}]
+    page2.headers = {}
+    with patch("requests.get", side_effect=[page1, page2]) as mock_get:
+        result = get_pr_files("org/repo", "7", "tok")
+    assert [f["filename"] for f in result] == ["a.py", "b.py"]
+    assert mock_get.call_args_list[0].args[0].endswith("/repos/org/repo/pulls/7/files")
+
+
+def _pr_size_env(tmp_path, overrides=None):
+    output_file = tmp_path / "github_output"
+    output_file.write_text("")
+    env = {
+        "GITHUB_TOKEN": "tok",
+        "GITHUB_REPOSITORY": "org/repo",
+        "PR_NUMBER": "7",
+        "GITHUB_OUTPUT": str(output_file),
+    }
+    env.update(overrides or {})
+    return output_file, env
+
+
+def test_cmd_pr_size_writes_summary(tmp_path):
+    output_file, env = _pr_size_env(tmp_path)
+    files = [
+        {"filename": "src/app.py", "additions": 150, "deletions": 50},
+        {"filename": "package-lock.json", "additions": 900, "deletions": 0},
+    ]
+    with (
+        patch.dict("os.environ", env, clear=False),
+        patch("pickaroo.get_pr_files", return_value=files) as mock_get,
+    ):
+        cmd_pr_size()
+    mock_get.assert_called_once_with("org/repo", "7", "tok")
+    assert "summary=(+150, -50)\n" in output_file.read_text()
+
+
+def test_cmd_pr_size_is_non_fatal_on_api_error(tmp_path, capsys):
+    output_file, env = _pr_size_env(tmp_path)
+    with (
+        patch.dict("os.environ", env, clear=False),
+        patch("pickaroo.get_pr_files", side_effect=requests.HTTPError("500")),
+    ):
+        cmd_pr_size()
+    assert "summary=\n" in output_file.read_text()
+    assert "WARNING" in capsys.readouterr().out
