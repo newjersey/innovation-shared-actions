@@ -4,6 +4,7 @@ import os
 import random
 import re
 import sys
+import uuid
 
 import requests
 from slack import auth_test, get_profile, post_message, update_message
@@ -668,7 +669,7 @@ def cmd_build_messages():
     repo_name = repository.split("/")[1]
     pr_type = "Show" if show else "Review"
 
-    message = build_main_message(
+    message = os.environ.get("MESSAGE_OVERRIDE") or build_main_message(
         pr_url=pr_url,
         pr_type=pr_type,
         repo_name=repo_name,
@@ -690,7 +691,11 @@ def cmd_build_messages():
         )
 
     with open(github_env, "a") as f:
-        f.write(f"MESSAGE={message}\n")
+        if "\n" in message or "\r" in message:
+            delimiter = f"ghadelimiter_{uuid.uuid4()}"
+            f.write(f"MESSAGE<<{delimiter}\n{message}\n{delimiter}\n")
+        else:
+            f.write(f"MESSAGE={message}\n")
         f.write(f"THREAD_MESSAGE={thread_message}\n")
 
 

@@ -322,6 +322,32 @@ def test_cmd_build_messages_pr_title_with_special_chars_does_not_break(tmp_path)
     assert title in content
 
 
+def test_cmd_build_messages_preserves_formatted_title_and_size(tmp_path):
+    title = "<https://example.com/123|AB#123> Fix the bug"
+    github_env, env = _build_messages_env(
+        tmp_path, {"PR_TITLE": title, "PR_SIZE": "(+12, -3)"}
+    )
+    with patch.dict("os.environ", env, clear=True):
+        cmd_build_messages()
+    assert f"**{title}** _(+12, -3)_" in github_env.read_text()
+
+
+def test_cmd_build_messages_override_replaces_main_message_and_keeps_thread(tmp_path):
+    override = "Custom message\nMESSAGE=not another variable"
+    github_env, env = _build_messages_env(
+        tmp_path, {"MESSAGE_OVERRIDE": override, "PR_SIZE": "(+12, -3)"}
+    )
+    with patch.dict("os.environ", env, clear=True):
+        cmd_build_messages()
+    content = github_env.read_text()
+    first_line, rest = content.split("\n", 1)
+    delimiter = first_line.removeprefix("MESSAGE<<")
+    assert first_line.startswith("MESSAGE<<")
+    assert rest.startswith(f"{override}\n{delimiter}\nTHREAD_MESSAGE=")
+    assert "(+12, -3)" not in content
+    assert "<@U123>" in content
+
+
 def test_cmd_build_messages_no_thread_when_no_new_picks(tmp_path):
     """No new reviewers picked means no thread notification."""
     github_env, env = _build_messages_env(
