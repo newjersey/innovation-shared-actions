@@ -47,6 +47,14 @@ on:
         default: true
         type: boolean
         description: If true, include the PR's added/removed line counts (excluding lockfiles, generated files, and deleted files) in the Slack message
+      message_title:
+        type: string
+        required: false
+        description: Optional formatted PR title for the standard Slack message; defaults to the PR title
+      message_override:
+        type: string
+        required: false
+        description: Optional replacement for the entire main Slack message; takes precedence over message_title and report_changes
     secrets:
       SLACK_OAUTH_TOKEN:
         required: false
@@ -113,16 +121,29 @@ jobs:
           github_usernames: ${{ github.event.pull_request.user.login }}
           github_slack_mapping: ${{ vars.GH_SLACK_USER_MAP }}
 
+      - name: Gather current reviewers
+        id: current-reviewers
+        shell: bash
+        env:
+          SHOW: ${{ inputs.show }}
+          SELECTED_REVIEWERS: ${{ steps.request-reviewers.outputs.all_reviewers }}
+        run: |
+          if [ "$SHOW" = "true" ]; then
+            reviewers="$(jq -r '[.pull_request.requested_reviewers[]?.login] | join(" ")' "$GITHUB_EVENT_PATH")"
+          else
+            reviewers="$SELECTED_REVIEWERS"
+          fi
+          echo "github-usernames=$reviewers" >> "$GITHUB_OUTPUT"
+
       - name: Look up current reviewers in Slack
         id: lookup-current-reviewers
-        if: ${{ !inputs.show }}
         uses: ./.github/actions/lookup-slack-users
         with:
-          github_usernames: ${{ steps.request-reviewers.outputs.all_reviewers }}
+          github_usernames: ${{ steps.current-reviewers.outputs.github-usernames }}
           github_slack_mapping: ${{ vars.GH_SLACK_USER_MAP }}
 
       - name: Compute PR size
-        if: ${{ inputs.report_changes }}
+        if: ${{ inputs.report_changes && inputs.message_override == '' }}
         id: pr-size
         run: python .github/scripts/pickaroo.py pr-size
         env:
@@ -136,9 +157,10 @@ jobs:
           ALL_REVIEWER_MENTIONS: ${{ steps.lookup-current-reviewers.outputs.formatted_string }}
           AUTHOR_MENTION: ${{ steps.lookup-pr-author.outputs.formatted_string }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_TITLE: ${{ inputs.message_title || github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_SIZE: ${{ steps.pr-size.outputs.summary }}
+          MESSAGE_OVERRIDE: ${{ inputs.message_override }}
           SHOW: ${{ inputs.show }}
 
       - name: Send Slack messages
@@ -167,6 +189,7 @@ jobs:
           COMMENT_ID: ${{ steps.find-comment.outputs.comment-id }}
 
   remove-label:
+    needs: pickaroo
     # only remove a label if one was added
     if: ${{ always() && github.event.action == 'labeled' }}
     runs-on: ubuntu-latest
